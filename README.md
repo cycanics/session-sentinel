@@ -1,7 +1,8 @@
 # session-sentinel
 
-A reboot, OOM kill, `kill -9` or closed terminal ends a Claude Code session without a trace, and you lose track of what was running.
-session-sentinel records every session start and clean exit, so it can list the sessions that died and give you the command to resume each one.
+**Running many Claude Code sessions? Know which ones died, and bring them back.**
+
+A reboot or an OOM kill takes down a dozen sessions at once, and Claude Code leaves no record of which ones were mid-task. session-sentinel records every session start and clean exit, lists the ones that never finished, and gives you the resume command for each, or reopens them all as terminal tabs (`claude-resume-tabs`).
 
 ```
 /plugin marketplace add cycanics/session-sentinel
