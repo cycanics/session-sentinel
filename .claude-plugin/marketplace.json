@@ -1,0 +1,15 @@
+{
+  "name": "session-sentinel",
+  "description": "Find and resume Claude Code sessions that died without exiting cleanly",
+  "owner": {
+    "name": "cycanics",
+    "url": "https://github.com/cycanics"
+  },
+  "plugins": [
+    {
+      "name": "session-sentinel",
+      "description": "Find Claude Code sessions killed by a reboot, OOM, kill -9, or a closed terminal, and resume them",
+      "source": "./plugins/session-sentinel"
+    }
+  ]
+}

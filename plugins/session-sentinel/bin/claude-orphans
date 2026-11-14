@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""List Claude Code sessions that were never closed cleanly.
+
+A clean exit fires a SessionEnd hook with a quit reason. A reboot, OOM kill,
+or `kill -9` fires none; a hangup (closed or crashed terminal) fires one with
+reason "other". So: started, no SessionEnd, not currently running
+=> died unclean.
+
+Sessions are attributed to the boot they died in via the kernel boot_id
+recorded at start, so a reboot kill is distinguished from a mid-boot crash
+without guessing from timestamps.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import sentinel  # noqa: E402
+
+
+def current_boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def live_sessions():
+    """Session ids whose process is genuinely still running.
+
+    Matches the recorded procStart against field 22 of /proc/<pid>/stat so a
+    PID recycled after a reboot is not mistaken for a live session.
+    """
+    live = set()
+    live_dir = os.path.join(sentinel.claude_dir(), "sessions")
+    if not os.path.isdir(live_dir):
+        return live
+    for name in os.listdir(live_dir):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(live_dir, name)) as fh:
+                rec = json.load(fh)
+        except (ValueError, OSError):
+            continue
+        pid, sid = rec.get("pid"), rec.get("sessionId")
+        if not pid or not sid:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                stat = fh.read()
+            starttime = stat[stat.rindex(")") + 2:].split()[19]
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        except (OSError, ValueError, IndexError):
+            continue
+        # No procStart recorded: fall back to the process name, so a PID
+        # recycled across a reboot cannot silently mask a dead session.
+        if rec.get("procStart") == starttime or (
+            rec.get("procStart") is None and comm == "claude"
+        ):
+            live.add(sid)
+    return live
+
+
+def boots():
+    """[(first_epoch, last_epoch)] oldest first; [] if journald is unavailable."""
+    try:
+        out = subprocess.run(
+            ["journalctl", "--list-boots", "-o", "json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        return sorted((b["first_entry"] / 1e6, b["last_entry"] / 1e6)
+                      for b in json.loads(out.stdout))
+    except Exception:
+        return []
+
+
+def owning_boot(when, boot_list):
+    """(index, first, last) of the boot that was running at `when`, or None.
+
+    Picks the latest boot that started before `when`, rather than requiring
+    `when` to fall inside the journal's range -- activity recorded after the
+    last journal entry (during shutdown) still belongs to that boot.
+    """
+    found = None
+    for i, (first, last) in enumerate(boot_list):
+        if first <= when:
+            found = (i, first, last)
+        else:
+            break
+    return found
+
+
+def classify(rec, when, cur_boot, boot_list):
+    """-> (cause, boot_end_epoch or None)
+
+    Note `when` is last *activity*, not time of death: an idle session stops
+    writing long before a reboot kills it. So proximity of the last activity to
+    a boot boundary says nothing, and is deliberately not used. A mid-boot
+    crash is only asserted when the boot_id proves the machine never rebooted.
+    """
+    window = owning_boot(when, boot_list)
+    is_current = window is not None and window[0] == len(boot_list) - 1
+    rec_boot = rec.get("boot_id")
+
+    if rec_boot and cur_boot:
+        if rec_boot == cur_boot:
+            return "crash", None  # machine still up: it really did die alone
+        return "reboot", (window[2] if window and not is_current else None)
+
+    # Legacy record with no boot_id. If its boot has since ended, the reboot
+    # is what killed it; we cannot prove an earlier crash, so we do not guess.
+    if window is None:
+        return "unknown", None
+    return ("crash", None) if is_current else ("reboot", window[2])
+
+
+def human_size(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024 or unit == "G":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--all", action="store_true",
+                    help="include orphans whose transcript no longer exists")
+    ap.add_argument("--this-boot", action="store_true",
+                    help="only sessions that died since the last reboot")
+    ap.add_argument("--cwd", help="only sessions started in this directory")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--rescan", action="store_true",
+                    help="search again now for transcripts not found earlier")
+    ap.add_argument("--compact", action="store_true",
+                    help="compact the lifecycle log now, then exit")
+    ap.add_argument("--keep-days", type=int, default=sentinel.DEFAULT_KEEP_DAYS,
+                    metavar="N", help="with --compact: keep closed sessions "
+                    f"this many days (default {sentinel.DEFAULT_KEEP_DAYS})")
+    args = ap.parse_args()
+
+    if args.compact:
+        before, after = sentinel.compact(args.keep_days)
+        print(f"lifecycle log: {before} -> {after} lines")
+        return 0
+
+    sessions, coverage = sentinel.collect()
+    if not sessions:
+        print("No session history recorded yet.\n"
+              "Install the session-sentinel plugin's hooks, then start a new session.",
+              file=sys.stderr)
+        return 1
+
+    live = live_sessions()
+    # Orphan candidates: a start with no later clean end, not running now.
+    # Everything below touches transcripts for these only.
+    candidates = {sid: s for sid, s in sessions.items()
+                  if s["start"] is not None and not sentinel.is_closed(s)
+                  and sid not in live}
+
+    cur_boot = current_boot_id()
+    boot_list = boots() if candidates else []
+    cwd_filter = os.path.abspath(args.cwd) if args.cwd else None
+    locator = sentinel.Locator(rescan=args.rescan)
+
+    orphans = []
+    for sid, s in candidates.items():
+        rec = s["start"]
+        if cwd_filter and rec.get("cwd") != cwd_filter:
+            continue
+
+        stats = locator.stats(sid, s)
+        if stats is None:
+            if not args.all:
+                continue  # nothing was ever written; nothing to recover
+            transcript, mtime, size, turns = rec.get("transcript_path"), rec.get("ts", 0), 0, 0
+        else:
+            transcript, mtime, size, turns = stats
+
+        cause, boot_end = classify(rec, mtime, cur_boot, boot_list)
+        orphans.append({
+            "session_id": sid,
+            "cwd": rec.get("cwd"),
+            "model": rec.get("model"),
+            "transcript": transcript,
+            "transcript_exists": stats is not None,
+            "last_activity": mtime,
+            "size": size,
+            "user_turns": turns,
+            "cause": cause,
+            "boot_end": boot_end,
+        })
+    locator.save(candidates)
+
+    if args.this_boot:
+        orphans = [o for o in orphans if o["cause"] == "crash"]
+
+    orphans.sort(key=lambda o: o["last_activity"], reverse=True)
+
+    if args.json:
+        json.dump(orphans, sys.stdout, indent=2)
+        print()
+        return 0
+
+    if not orphans:
+        print("No unclean sessions found.")
+        return 0
+
+    print(f"{len(orphans)} session(s) started but never closed cleanly "
+          f"(tracking since {time.strftime('%F', time.localtime(coverage))})\n")
+
+    groups = {}
+    for o in orphans:
+        groups.setdefault((o["cause"], o["boot_end"]), []).append(o)
+
+    def group_order(key):
+        cause, boot_end = key
+        if cause == "crash":      # this boot, machine still up: most actionable
+            return float("inf")
+        if cause == "unknown":    # predates journald retention: least useful
+            return float("-inf")
+        return boot_end or 0
+
+    home = os.path.expanduser("~")
+    for (cause, boot_end) in sorted(groups, key=group_order, reverse=True):
+        if cause == "reboot":
+            head = ("Killed by reboot at "
+                    f"{time.strftime('%F %H:%M', time.localtime(boot_end))}"
+                    if boot_end else "Killed by a reboot")
+        elif cause == "crash":
+            head = "Died mid-boot (crash / kill -9 / OOM / terminal closed)"
+        else:
+            head = "Unattributed"
+        print(f"  {head}")
+        for o in groups[(cause, boot_end)]:
+            cwd = (o["cwd"] or "?").replace(home, "~")
+            when = time.strftime("%F %H:%M", time.localtime(o["last_activity"]))
+            mark = "" if o["transcript_exists"] else "  [transcript pruned]"
+            print(f"    {o['session_id'][:8]}  {when}  {human_size(o['size']):>6}  "
+                  f"{o['user_turns']:>3} turns  {cwd}{mark}")
+        print()
+
+    pruned = sum(1 for o in orphans if not o["transcript_exists"])
+    if pruned:
+        print(f"  {pruned} orphan(s) have no transcript left and cannot be resumed.")
+    print("Resume:  cd <cwd> && claude --resume <session-id>")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

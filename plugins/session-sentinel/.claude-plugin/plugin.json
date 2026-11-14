@@ -1,0 +1,13 @@
+{
+  "name": "session-sentinel",
+  "description": "Find Claude Code sessions that were never closed cleanly - killed by a reboot, OOM, kill -9, or a closed terminal - and resume them",
+  "version": "0.2.0",
+  "author": {
+    "name": "cycanics",
+    "url": "https://github.com/cycanics"
+  },
+  "homepage": "https://github.com/cycanics/session-sentinel",
+  "repository": "https://github.com/cycanics/session-sentinel",
+  "license": "MIT",
+  "keywords": ["sessions", "resume", "crash", "reboot", "hooks"]
+}

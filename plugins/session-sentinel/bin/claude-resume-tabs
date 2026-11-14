@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Reopen unclean-exit Claude Code sessions as GNOME Terminal tabs.
+
+Takes the orphans `claude-orphans` finds and gives each one a tab running
+`claude --resume <id>` in that session's original working directory.
+
+Tabs are created by talking to gnome-terminal-server over D-Bus
+(org.gnome.Terminal.Factory0) rather than by running the `gnome-terminal`
+CLI. The CLI is a GApplication client that forwards its command line to the
+running server and waits for a reply; on some setups that call never returns
+and no terminal is created. The Factory0 API the server exports is
+unaffected, so it is what this uses.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+ORPHANS = os.path.join(BIN_DIR, "claude-orphans")
+
+BUS_NAME = "org.gnome.Terminal"
+FACTORY_PATH = "/org/gnome/Terminal/Factory0"
+FACTORY_IFACE = "org.gnome.Terminal.Factory0"
+WINDOW_PATH = "/org/gnome/Terminal/window"
+TERMINAL_IFACE = "org.gnome.Terminal.Terminal0"
+
+
+def die(msg):
+    sys.exit(f"claude-resume-tabs: {msg}")
+
+
+try:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+except (ImportError, ValueError) as exc:  # pragma: no cover - environment
+    die(f"needs python3-gi (Gio): {exc}\n  sudo apt install python3-gi")
+
+
+# --- gnome-terminal over D-Bus ------------------------------------------
+
+
+def session_bus():
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as exc:
+        die(f"no session D-Bus: {exc.message}")
+
+
+def call(bus, path, iface, method, params):
+    try:
+        return bus.call_sync(
+            BUS_NAME, path, iface, method, params, None,
+            Gio.DBusCallFlags.NONE, 15000, None,
+        )
+    except GLib.Error as exc:
+        die(f"{iface}.{method} failed: {exc.message}")
+
+
+def require_terminal(bus):
+    """gnome-terminal-server must already own the name; do not activate it."""
+    reply = bus.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", GLib.Variant("(s)", (BUS_NAME,)), GLib.VariantType("(b)"),
+        Gio.DBusCallFlags.NONE, 5000, None,
+    )
+    if not reply.unpack()[0]:
+        die("gnome-terminal is not running — open a terminal window first")
+
+
+def list_windows(bus):
+    """-> sorted list of gnome-terminal window ids currently open."""
+    reply = call(
+        bus, WINDOW_PATH, "org.freedesktop.DBus.Introspectable", "Introspect",
+        None,
+    )
+    xml = reply.unpack()[0]
+    return sorted(int(n) for n in re.findall(r'<node name="(\d+)"', xml))
+
+
+def create_tab(bus, window_id=None, title=None):
+    """-> object path of a new terminal; a tab of `window_id`, else a new window."""
+    opts = {}
+    if window_id is not None:
+        opts["window-id"] = GLib.Variant("u", window_id)
+    if title:
+        opts["title"] = GLib.Variant("s", title)
+    reply = call(
+        bus, FACTORY_PATH, FACTORY_IFACE, "CreateInstance",
+        GLib.Variant("(a{sv})", (opts,)),
+    )
+    return reply.unpack()[0]
+
+
+def exec_in(bus, screen_path, cwd, argv):
+    # Both cwd and argv cross the wire as NUL-terminated C strings.
+    opts = {"cwd": GLib.Variant("ay", cwd.encode() + b"\0")}
+    args = [a.encode() + b"\0" for a in argv]
+    call(
+        bus, screen_path, TERMINAL_IFACE, "Exec",
+        GLib.Variant("(a{sv}aay)", (opts, args)),
+    )
+
+
+# --- orphans -------------------------------------------------------------
+
+
+def load_orphans(args):
+    cmd = [ORPHANS, "--json"]
+    if args.this_boot:
+        cmd.append("--this-boot")
+    if args.all:
+        cmd.append("--all")
+    if args.cwd:
+        cmd += ["--cwd", args.cwd]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    except FileNotFoundError:
+        die(f"{ORPHANS} not found")
+    except subprocess.CalledProcessError as exc:
+        die(f"claude-orphans failed: {exc.stderr.strip()}")
+    return json.loads(out or "[]")
+
+
+def short(sid):
+    return sid.split("-")[0]
+
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def tab_script(sess, keep_open):
+    """Shell run inside the tab. Resumes, then holds the tab unless told not to."""
+    cwd = shlex.quote(sess["cwd"])
+    sid = shlex.quote(sess["session_id"])
+    lines = [
+        f'cd {cwd} || {{ echo "cannot resume from here"; exec "$SHELL" -l; }}',
+        f"claude --resume {sid}",
+    ]
+    if keep_open:
+        lines += [
+            "status=$?",
+            'echo; echo "[claude exited: $status] tab kept open — Ctrl-D to close"',
+            'exec "$SHELL" -l',
+        ]
+    return "\n".join(lines)
+
+
+# --- main ----------------------------------------------------------------
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Reopen unclean-exit Claude sessions as GNOME Terminal tabs.",
+    )
+    sel = ap.add_argument_group("which sessions")
+    sel.add_argument("--this-boot", action="store_true",
+                     help="only sessions that died since the last reboot")
+    sel.add_argument("--cwd", help="only sessions started in this directory")
+    sel.add_argument("--all", action="store_true",
+                     help="include orphans whose transcript no longer exists")
+    sel.add_argument("--min-turns", type=int, default=1, metavar="N",
+                     help="skip sessions with fewer than N user turns (default 1)")
+    sel.add_argument("--limit", type=int, metavar="N",
+                     help="open at most N tabs, newest first")
+    sel.add_argument("--session", action="append", metavar="ID",
+                     help="resume only this session id (repeatable; prefix ok)")
+    sel.add_argument("--force", action="store_true",
+                     help="include sessions whose working directory is gone")
+
+    win = ap.add_argument_group("where the tabs go")
+    win.add_argument("--window", type=int, metavar="ID",
+                     help="add tabs to this existing window (see --list-windows)")
+    win.add_argument("--list-windows", action="store_true",
+                     help="print open gnome-terminal window ids and exit")
+
+    ap.add_argument("--close-on-exit", action="store_true",
+                    help="let a tab close when claude exits (default: keep it open)")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="print what would be opened, open nothing")
+    ap.add_argument("-y", "--yes", action="store_true", help="skip the confirmation")
+    args = ap.parse_args()
+
+    bus = session_bus()
+    require_terminal(bus)
+
+    if args.list_windows:
+        for wid in list_windows(bus):
+            print(wid)
+        return
+
+    sessions = load_orphans(args)
+
+    if args.session:
+        wanted = tuple(args.session)
+        sessions = [s for s in sessions if s["session_id"].startswith(wanted)]
+    else:
+        sessions = [s for s in sessions if s.get("user_turns", 0) >= args.min_turns]
+
+    skipped = []
+    if not args.force:
+        keep = []
+        for s in sessions:
+            (keep if os.path.isdir(s["cwd"]) else skipped).append(s)
+        sessions = keep
+
+    sessions.sort(key=lambda s: s.get("last_activity") or 0, reverse=True)
+    if args.limit:
+        sessions = sessions[: args.limit]
+
+    for s in skipped:
+        print(f"skip {short(s['session_id'])}  working directory is gone: {tilde(s['cwd'])}")
+    if skipped and not sessions:
+        print("(--force opens them anyway, but --resume will not find the transcript)")
+    if not sessions:
+        print("nothing to resume")
+        return
+
+    where = f"window {args.window}" if args.window else "a new window"
+    print(f"{len(sessions)} tab(s) in {where}:")
+    for s in sessions:
+        print(f"  {short(s['session_id'])}  {s.get('user_turns', 0):>4} turns  {tilde(s['cwd'])}")
+
+    if args.dry_run:
+        return
+    if not args.yes:
+        try:
+            if input("open? [y/N] ").strip().lower() not in ("y", "yes"):
+                return
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+    target = args.window
+    if target is not None and target not in list_windows(bus):
+        die(f"no gnome-terminal window with id {target} (see --list-windows)")
+
+    for s in sessions:
+        before = list_windows(bus) if target is None else None
+        title = f"{short(s['session_id'])} {os.path.basename(s['cwd']) or '/'}"
+        screen = create_tab(bus, window_id=target, title=title)
+        exec_in(bus, screen, s["cwd"],
+                ["/bin/bash", "-c", tab_script(s, not args.close_on_exit)])
+        if target is None:
+            # First tab opened a window; the rest become tabs of it.
+            new = [w for w in list_windows(bus) if w not in before]
+            if not new:
+                die("could not identify the window that was just created")
+            target = new[0]
+
+    print(f"opened {len(sessions)} tab(s) in window {target}")
+
+
+if __name__ == "__main__":
+    main()
