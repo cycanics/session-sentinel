@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "session-sentinel",
-      "description": "Find Claude Code sessions killed by a reboot, OOM, kill -9, or a closed terminal, and resume them",
+      "description": "Find and restore Claude Code sessions killed by a reboot, an OOM or a crash.",
       "source": "./plugins/session-sentinel"
     }
   ]

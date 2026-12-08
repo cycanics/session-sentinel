@@ -257,5 +257,81 @@ class SentinelTest(unittest.TestCase):
         self.assertEqual({f"s{i}" for i in range(n)}, sids - {None})
 
 
+RESUME_TABS = os.path.join(ROOT, "bin", "claude-resume-tabs")
+
+
+def load_resume_tabs():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("claude_resume_tabs", RESUME_TABS)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class ResumeFromTest(unittest.TestCase):
+    """claude-resume-tabs --from: sessions picked by another tool."""
+
+    def setUp(self):
+        self.tabs = load_resume_tabs()
+        self.dir = tempfile.mkdtemp(prefix="sentinel-from-")
+        self.live = os.path.join(self.dir, "live")
+        os.makedirs(self.live)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def args(self, **kw):
+        import argparse
+        base = dict(from_="x", session=None, min_turns=1, force=False, limit=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def write(self, data):
+        path = os.path.join(self.dir, "list.json")
+        with open(path, "w") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_records_without_turn_counts_are_kept(self):
+        recs = [{"session_id": "aaa-1", "cwd": self.live, "title": "fix the thing"},
+                {"session_id": "bbb-2", "cwd": self.live}]
+        got, skipped = self.tabs.select(self.tabs.load_from(self.write(recs)), self.args())
+        self.assertEqual([s["session_id"] for s in got], ["aaa-1", "bbb-2"])
+        self.assertEqual(skipped, [])
+
+    def test_gone_cwd_is_skipped_and_order_kept(self):
+        recs = [{"session_id": "aaa-1", "cwd": os.path.join(self.dir, "gone")},
+                {"session_id": "ccc-3", "cwd": self.live},
+                {"session_id": "bbb-2", "cwd": self.live}]
+        got, skipped = self.tabs.select(recs, self.args(limit=1))
+        self.assertEqual([s["session_id"] for s in got], ["ccc-3"])
+        self.assertEqual([s["session_id"] for s in skipped], ["aaa-1"])
+
+    def test_session_prefix_filters_from_records(self):
+        recs = [{"session_id": "aaa-1", "cwd": self.live}, {"session_id": "bbb-2", "cwd": self.live}]
+        got, _ = self.tabs.select(recs, self.args(session=["bb"]))
+        self.assertEqual([s["session_id"] for s in got], ["bbb-2"])
+
+    def test_bad_input_is_refused(self):
+        for bad in ([{"cwd": self.live}], {"session_id": "a", "cwd": self.live}, [{"session_id": "a", "cwd": ""}],
+                    [{"session_id": "--dangerously-skip-permissions", "cwd": self.live}],
+                    [{"session_id": "a", "cwd": self.live, "title": 7}]):
+            with self.assertRaises(SystemExit):
+                self.tabs.load_from(self.write(bad))
+        path = os.path.join(self.dir, "broken.json")
+        with open(path, "w") as fh:
+            fh.write("[{")
+        with self.assertRaises(SystemExit):
+            self.tabs.load_from(path)
+
+    def test_from_does_not_combine_with_orphan_filters(self):
+        r = subprocess.run([sys.executable, RESUME_TABS, "--from", "-", "--this-boot"],
+                           input="[]", capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("do not combine with --from", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

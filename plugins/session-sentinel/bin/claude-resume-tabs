@@ -128,6 +128,69 @@ def load_orphans(args):
     return json.loads(out or "[]")
 
 
+def load_from(path):
+    """Session records from a file or stdin ('-'): a JSON list of objects with
+    session_id and cwd; title optional. Other tools pick the sessions."""
+    try:
+        if path == "-":
+            data = json.load(sys.stdin)
+        else:
+            with open(path) as fh:
+                data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        die(f"--from {path}: {exc}")
+    if not isinstance(data, list):
+        die(f"--from {path}: expected a JSON list of sessions")
+    for i, s in enumerate(data):
+        if not (isinstance(s, dict) and isinstance(s.get("session_id"), str) and s["session_id"]
+                and isinstance(s.get("cwd"), str) and s["cwd"]):
+            die(f"--from {path}: entry {i} needs session_id and cwd")
+        if s["session_id"].startswith("-"):
+            die(f"--from {path}: entry {i}: session_id {s['session_id']!r} is not a session id")
+        if not isinstance(s.get("title", ""), str):
+            die(f"--from {path}: entry {i}: title must be a string")
+    return data
+
+
+def select(sessions, args):
+    """Apply --session / --min-turns, the cwd check and --limit. Records given
+    with --from carry no turn count, so --min-turns does not apply to them."""
+    if args.session:
+        wanted = tuple(args.session)
+        sessions = [s for s in sessions if s["session_id"].startswith(wanted)]
+    elif not args.from_:
+        sessions = [s for s in sessions if s.get("user_turns", 0) >= args.min_turns]
+
+    skipped = []
+    if not args.force:
+        keep = []
+        for s in sessions:
+            (keep if os.path.isdir(s["cwd"]) else skipped).append(s)
+        sessions = keep
+
+    if not args.from_:
+        sessions.sort(key=lambda s: s.get("last_activity") or 0, reverse=True)
+    if args.limit:
+        sessions = sessions[: args.limit]
+    return sessions, skipped
+
+
+def confirm(prompt, from_stdin):
+    """Ask on the terminal. With --from - stdin holds the list, so ask on /dev/tty."""
+    try:
+        if not from_stdin:
+            return input(prompt).strip().lower() in ("y", "yes")
+        with open("/dev/tty", "r+") as tty:
+            tty.write(prompt)
+            tty.flush()
+            return tty.readline().strip().lower() in ("y", "yes")
+    except OSError:
+        die("no terminal to confirm on: pass -y")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
 def short(sid):
     return sid.split("-")[0]
 
@@ -162,6 +225,9 @@ def main():
         description="Reopen unclean-exit Claude sessions as GNOME Terminal tabs.",
     )
     sel = ap.add_argument_group("which sessions")
+    sel.add_argument("--from", dest="from_", metavar="FILE",
+                     help="resume the sessions listed in FILE ('-' = stdin) instead of "
+                          "the orphans: a JSON list of {session_id, cwd, title?}")
     sel.add_argument("--this-boot", action="store_true",
                      help="only sessions that died since the last reboot")
     sel.add_argument("--cwd", help="only sessions started in this directory")
@@ -188,6 +254,8 @@ def main():
                     help="print what would be opened, open nothing")
     ap.add_argument("-y", "--yes", action="store_true", help="skip the confirmation")
     args = ap.parse_args()
+    if args.from_ and (args.this_boot or args.cwd or args.all):
+        ap.error("--this-boot, --cwd and --all select orphans; they do not combine with --from")
 
     bus = session_bus()
     require_terminal(bus)
@@ -197,24 +265,8 @@ def main():
             print(wid)
         return
 
-    sessions = load_orphans(args)
-
-    if args.session:
-        wanted = tuple(args.session)
-        sessions = [s for s in sessions if s["session_id"].startswith(wanted)]
-    else:
-        sessions = [s for s in sessions if s.get("user_turns", 0) >= args.min_turns]
-
-    skipped = []
-    if not args.force:
-        keep = []
-        for s in sessions:
-            (keep if os.path.isdir(s["cwd"]) else skipped).append(s)
-        sessions = keep
-
-    sessions.sort(key=lambda s: s.get("last_activity") or 0, reverse=True)
-    if args.limit:
-        sessions = sessions[: args.limit]
+    sessions = load_from(args.from_) if args.from_ else load_orphans(args)
+    sessions, skipped = select(sessions, args)
 
     for s in skipped:
         print(f"skip {short(s['session_id'])}  working directory is gone: {tilde(s['cwd'])}")
@@ -227,16 +279,15 @@ def main():
     where = f"window {args.window}" if args.window else "a new window"
     print(f"{len(sessions)} tab(s) in {where}:")
     for s in sessions:
-        print(f"  {short(s['session_id'])}  {s.get('user_turns', 0):>4} turns  {tilde(s['cwd'])}")
+        if args.from_:
+            print(f"  {short(s['session_id'])}  {tilde(s['cwd'])}  {s.get('title') or ''}".rstrip())
+        else:
+            print(f"  {short(s['session_id'])}  {s.get('user_turns', 0):>4} turns  {tilde(s['cwd'])}")
 
     if args.dry_run:
         return
     if not args.yes:
-        try:
-            if input("open? [y/N] ").strip().lower() not in ("y", "yes"):
-                return
-        except (EOFError, KeyboardInterrupt):
-            print()
+        if not confirm("open? [y/N] ", from_stdin=args.from_ == "-"):
             return
 
     target = args.window
@@ -245,7 +296,7 @@ def main():
 
     for s in sessions:
         before = list_windows(bus) if target is None else None
-        title = f"{short(s['session_id'])} {os.path.basename(s['cwd']) or '/'}"
+        title = s.get("title") or f"{short(s['session_id'])} {os.path.basename(s['cwd']) or '/'}"
         screen = create_tab(bus, window_id=target, title=title)
         exec_in(bus, screen, s["cwd"],
                 ["/bin/bash", "-c", tab_script(s, not args.close_on_exit)])

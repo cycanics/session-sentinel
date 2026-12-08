@@ -1,7 +1,7 @@
 {
   "name": "session-sentinel",
-  "description": "Find Claude Code sessions that were never closed cleanly - killed by a reboot, OOM, kill -9, or a closed terminal - and resume them",
-  "version": "0.2.0",
+  "description": "Find and restore Claude Code sessions killed by a reboot, an OOM or a crash.",
+  "version": "0.3.0",
   "author": {
     "name": "cycanics",
     "url": "https://github.com/cycanics"

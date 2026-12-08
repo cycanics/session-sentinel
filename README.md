@@ -1,6 +1,6 @@
 # session-sentinel
 
-**Running many Claude Code sessions? Know which ones died, and bring them back.**
+**Find and restore Claude Code sessions killed by a reboot, an OOM or a crash.**
 
 A reboot or an OOM kill takes down a dozen sessions at once, and Claude Code leaves no record of which ones were mid-task. session-sentinel records every session start and clean exit, lists the ones that never finished, and gives you the resume command for each, or reopens them all as terminal tabs (`claude-resume-tabs`).
 
@@ -52,6 +52,12 @@ whose directory is gone are skipped; `--min-turns 0` and `--force` override
 that. A tab stays open after `claude` exits so a failed resume stays visible;
 `--close-on-exit` turns that off. Other flags: `--limit N`, `--session ID`
 (repeatable, prefix match), `--this-boot`, `--cwd DIR`, `--all`, `-y`.
+
+`--from FILE` (`-` = stdin) resumes sessions another tool picked instead of the
+orphans: a JSON list of `{"session_id": …, "cwd": …, "title": …}` (`title`
+optional; it names the tab). `--min-turns` does not apply to these, the list
+order is kept, and `--this-boot`/`--cwd`/`--all` are refused. With `--from -`
+the confirmation is asked on the terminal (`/dev/tty`).
 
 ### Running the commands
 
